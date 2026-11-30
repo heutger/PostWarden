@@ -1,6 +1,6 @@
 [package]
 name = "postwarden"
-version = "0.1.0"
+version = "0.1.1"
 description = "A wrapper for Outlook on the web with Dock badge and re-authentication alerts"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -17,6 +17,11 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[features]
+# Local diagnosis only, never for releases: Safari's Web Inspector (Develop menu)
+# can attach to PostWarden's web views.
+web-inspector = ["tauri/devtools"]
 
 [dependencies]
 tauri = { version = "2", features = [] }

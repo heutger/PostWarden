@@ -276,5 +276,178 @@ pub unsafe fn install_navigation_guard(
 pub fn release_navigation_guard(label: &str) {
     if MainThreadMarker::new().is_some() {
         GUARDS.with(|g| g.borrow_mut().remove(label));
+        CLOSE_GUARDS.with(|g| g.borrow_mut().remove(label));
+    }
+}
+
+/// Called when the page closes its own window (`window.close()`, or the opener closes
+/// the popup it opened).
+pub type CloseHandler = Box<dyn Fn()>;
+
+pub struct CloseIvars {
+    inner: Retained<AnyObject>,
+    on_close: CloseHandler,
+}
+
+thread_local! {
+    /// Installed close guards by window label (main thread only); `UIDelegate` is weak.
+    static CLOSE_GUARDS: RefCell<HashMap<String, Retained<CloseGuard>>> =
+        RefCell::new(HashMap::new());
+}
+
+define_class!(
+    /// UI delegate placed in front of wry's for popups. wry does not implement
+    /// `webViewDidClose:`, so `window.close()` (e.g. the sign-in popup closed by Outlook
+    /// once sign-in has finished) would leave an empty window behind. Everything else
+    /// goes to wry's delegate unchanged.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CloseIvars]
+    struct CloseGuard;
+
+    unsafe impl NSObjectProtocol for CloseGuard {}
+
+    impl CloseGuard {
+        #[unsafe(method(webViewDidClose:))]
+        fn web_view_did_close(&self, _webview: &AnyObject) {
+            (self.ivars().on_close)();
+        }
+
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to_selector(&self, selector: Sel) -> bool {
+            // SAFETY: NSObject's implementation of the same selector.
+            let own: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
+            // SAFETY: wry's delegate is a valid NSObject.
+            own || unsafe { msg_send![&*self.ivars().inner, respondsToSelector: selector] }
+        }
+
+        #[unsafe(method(forwardingTargetForSelector:))]
+        fn forwarding_target(&self, _selector: Sel) -> *mut AnyObject {
+            Retained::as_ptr(&self.ivars().inner) as *mut AnyObject
+        }
+    }
+);
+
+/// Puts [`CloseGuard`] in front of the webview's current (wry) UI delegate and keeps it
+/// under `label` until [`release_navigation_guard`]. Returns false if there is none.
+///
+/// # Safety
+/// `wkwebview` must be the `WKWebView*` handed out by `with_webview` (main thread).
+pub unsafe fn install_close_guard(
+    wkwebview: *mut c_void,
+    label: &str,
+    on_close: CloseHandler,
+) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(webview) = (wkwebview as *const AnyObject).as_ref() else {
+        return false;
+    };
+    let inner: Option<Retained<AnyObject>> = msg_send![webview, UIDelegate];
+    let Some(inner) = inner else {
+        return false;
+    };
+    let guard = CloseGuard::alloc(mtm).set_ivars(CloseIvars { inner, on_close });
+    let guard: Retained<CloseGuard> = msg_send![super(guard), init];
+    let _: () = msg_send![webview, setUIDelegate: &*guard];
+    CLOSE_GUARDS.with(|g| g.borrow_mut().insert(label.to_string(), guard));
+    true
+}
+
+/// Modal confirmation (NSAlert, warning style): true if `confirm` was chosen.
+/// Main thread only (menu handlers run there); false otherwise.
+pub fn confirm(title: &str, text: &str, confirm: &str, cancel: &str) -> bool {
+    use objc2::runtime::AnyClass;
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let Some(class) = AnyClass::get(c"NSAlert") else {
+        return false;
+    };
+    // NSAlertFirstButtonReturn
+    const FIRST_BUTTON: isize = 1000;
+    // SAFETY: main thread; NSAlert API with valid NSString arguments.
+    unsafe {
+        let alert: Retained<AnyObject> = msg_send![class, new];
+        let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(title)];
+        let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(text)];
+        let _: *mut AnyObject =
+            msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(confirm)];
+        let _: *mut AnyObject =
+            msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(cancel)];
+        let response: isize = msg_send![&*alert, runModal];
+        response == FIRST_BUTTON
+    }
+}
+
+/// Removes all website data (cookies, storage, caches) of the web view's data store –
+/// PostWarden's own, shared by all its windows – and calls `done` once WebKit has
+/// finished. Returns false (and never calls `done`) if that is not possible.
+///
+/// # Safety
+/// `wkwebview` must be the `WKWebView*` handed out by `with_webview` (main thread).
+pub unsafe fn clear_website_data(wkwebview: *mut c_void, done: Box<dyn FnOnce()>) -> bool {
+    use block2::RcBlock;
+    use objc2::runtime::AnyClass;
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let Some(webview) = (wkwebview as *const AnyObject).as_ref() else {
+        return false;
+    };
+    let (Some(store_class), Some(date_class)) = (
+        AnyClass::get(c"WKWebsiteDataStore"),
+        AnyClass::get(c"NSDate"),
+    ) else {
+        return false;
+    };
+    let config: *const AnyObject = msg_send![webview, configuration];
+    let Some(config) = config.as_ref() else {
+        return false;
+    };
+    let store: *const AnyObject = msg_send![config, websiteDataStore];
+    let Some(store) = store.as_ref() else {
+        return false;
+    };
+    let types: *const AnyObject = msg_send![store_class, allWebsiteDataTypes];
+    let since: *const AnyObject = msg_send![date_class, distantPast];
+    if types.is_null() || since.is_null() {
+        return false;
+    }
+    let done = RefCell::new(Some(done));
+    let handler = RcBlock::new(move || {
+        if let Some(f) = done.borrow_mut().take() {
+            f();
+        }
+    });
+    let _: () = msg_send![
+        store,
+        removeDataOfTypes: types,
+        modifiedSince: since,
+        completionHandler: &*handler
+    ];
+    true
+}
+
+/// Tells the Dock that a download finished at `path`: its Downloads stack bounces, as
+/// for Safari's downloads. A local distributed notification, nothing else.
+pub fn announce_download(path: &std::path::Path) {
+    use objc2::runtime::AnyClass;
+    let Some(class) = AnyClass::get(c"NSDistributedNotificationCenter") else {
+        return;
+    };
+    let Some(path) = path.to_str() else {
+        return;
+    };
+    // SAFETY: NSDistributedNotificationCenter API with valid NSString arguments.
+    unsafe {
+        let center: *const AnyObject = msg_send![class, defaultCenter];
+        let Some(center) = center.as_ref() else {
+            return;
+        };
+        let name = NSString::from_str("com.apple.DownloadFileFinished");
+        let object = NSString::from_str(path);
+        let _: () = msg_send![center, postNotificationName: &*name, object: &*object];
     }
 }

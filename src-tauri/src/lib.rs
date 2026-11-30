@@ -83,6 +83,10 @@ impl PopupDownloads {
     fn page_shown(&mut self) {
         self.keep_open = true;
     }
+    /// No download response pending and no download running.
+    fn idle(&self) -> bool {
+        self.responses == 0 && self.running == 0
+    }
     fn should_close(&self) -> bool {
         self.close_when_done && !self.keep_open && self.responses == 0 && self.running == 0
     }
@@ -101,6 +105,11 @@ struct NavState {
     idp_warned: Vec<String>,
     /// Popups that have committed an allowed (non-blank) document.
     popups_shown: std::collections::HashSet<String>,
+    /// Popups the page closed before they showed a page: hidden, closed once no
+    /// download is pending (Outlook closes its download popup right away).
+    popups_close_requested: std::collections::HashSet<String>,
+    /// Running downloads: source URL → target paths (the same URL may run twice).
+    download_targets: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     /// Empty popups whose only content is a running download (closed when it ends).
     popup_downloads: std::collections::HashMap<String, PopupDownloads>,
 }
@@ -114,6 +123,8 @@ impl Default for NavState {
             last_recover: None,
             idp_warned: Vec::new(),
             popups_shown: std::collections::HashSet::new(),
+            popups_close_requested: std::collections::HashSet::new(),
+            download_targets: std::collections::HashMap::new(),
             popup_downloads: std::collections::HashMap::new(),
         }
     }
@@ -518,6 +529,9 @@ fn install_guard<R: Runtime>(
     let app = app.clone();
     let app_for_response = app.clone();
     let popup = is_popup.then(|| window.clone());
+    let popup_close = popup.clone();
+    let app_close = app.clone();
+    let shared_close = shared.clone();
     let label = window.label().to_string();
     let installed = Arc::new(AtomicBool::new(false));
     let flag = installed.clone();
@@ -539,8 +553,19 @@ fn install_guard<R: Runtime>(
             )
         });
         // SAFETY: handle comes straight from Tauri, closure runs on the main thread.
-        let ok =
+        let mut ok =
             unsafe { macos::install_navigation_guard(wv.inner(), &label, policy, response_policy) };
+        // Popups closed by the page (`window.close()`, or Outlook closing the sign-in
+        // popup) must close their window too – wry does not do that.
+        if let Some(w) = popup_close.clone() {
+            let app_close = app_close.clone();
+            let shared_close = shared_close.clone();
+            let on_close: macos::CloseHandler = Box::new(move || {
+                popup_closed_by_page(&app_close, &shared_close, &w);
+            });
+            // SAFETY: as above.
+            ok = ok && unsafe { macos::install_close_guard(wv.inner(), &label, on_close) };
+        }
         flag.store(ok, Ordering::SeqCst);
     });
     let ok = dispatched.is_ok() && installed.load(Ordering::SeqCst);
@@ -609,13 +634,20 @@ fn download_handler<R: Runtime>(
     shared: Arc<Shared>,
 ) -> impl Fn(tauri::Webview<R>, DownloadEvent<'_>) -> bool + Send + Sync + 'static {
     move |webview, event| match event {
-        DownloadEvent::Requested { url, .. } => {
+        DownloadEvent::Requested { url, destination } => {
             let cfg = shared.cfg();
             let mut hosts = cfg.app_hosts.clone();
             hosts.extend(cfg.download_hosts.iter().cloned());
             match nav::download_decision(&hosts, &cfg.app_hosts, &url) {
                 Decision::Allow => {
                     log::write("Download gestartet");
+                    // Target path, for the Dock's Downloads stack once it has finished
+                    // (macOS reports no path in `Finished`). Memory only, never logged.
+                    lock(&shared.nav)
+                        .download_targets
+                        .entry(url.to_string())
+                        .or_default()
+                        .push(destination.clone());
                     // Counted for every window, so a later "close when done" never
                     // closes a popup while an earlier download still runs.
                     lock(&shared.nav)
@@ -641,12 +673,52 @@ fn download_handler<R: Runtime>(
                 }
             }
         }
-        DownloadEvent::Finished { success, .. } => {
+        DownloadEvent::Finished { url, success, .. } => {
+            let target = {
+                let mut nav = lock(&shared.nav);
+                let targets = nav.download_targets.get_mut(url.as_str());
+                let target = targets.and_then(|t| (!t.is_empty()).then(|| t.remove(0)));
+                if nav
+                    .download_targets
+                    .get(url.as_str())
+                    .is_some_and(Vec::is_empty)
+                {
+                    nav.download_targets.remove(url.as_str());
+                }
+                target
+            };
+            // Like Safari: the Downloads stack in the Dock bounces. (A notification is
+            // not shown while PostWarden is frontmost – which it is when downloading.)
+            #[cfg(target_os = "macos")]
+            if let (true, Some(path)) = (success, &target) {
+                macos::announce_download(path);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = target;
             log::write(if success {
                 "Download abgeschlossen"
             } else {
                 "Download fehlgeschlagen"
             });
+            // WebKit saves silently; no file name (it may reveal mail content).
+            let msg = if success {
+                Message::info(
+                    tr("Download abgeschlossen", "Download finished"),
+                    tr(
+                        "Die Datei liegt im Ordner „Downloads“.",
+                        "The file is in your Downloads folder.",
+                    ),
+                )
+            } else {
+                Message::info(
+                    tr("Download fehlgeschlagen", "Download failed"),
+                    tr(
+                        "Die Datei konnte nicht gespeichert werden.",
+                        "The file could not be saved.",
+                    ),
+                )
+            };
+            shared.notify(&app, msg);
             if let Some(d) = lock(&shared.nav).popup_downloads.get_mut(webview.label()) {
                 d.finished();
             }
@@ -657,6 +729,55 @@ fn download_handler<R: Runtime>(
     }
 }
 
+/// How long a popup the page closed early may stay hidden waiting for its download.
+const CLOSED_POPUP_GRACE: Duration = Duration::from_secs(60);
+
+/// The page closed a popup (`window.close()` or the opener closed it). A popup that has
+/// shown a page (sign-in, compose, …) closes right away. One that never showed a page
+/// may still be loading an attachment – Outlook opens the download URL in a popup and
+/// closes it at once; closing the window would cancel the download. It is hidden and
+/// closed once no download is pending; without one, after `CLOSED_POPUP_GRACE`.
+fn popup_closed_by_page<R: Runtime>(
+    app: &AppHandle<R>,
+    shared: &Arc<Shared>,
+    w: &WebviewWindow<R>,
+) {
+    let label = w.label().to_string();
+    let shown = {
+        let mut nav = lock(&shared.nav);
+        let shown = nav.popups_shown.contains(&label);
+        if !shown {
+            nav.popups_close_requested.insert(label.clone());
+        }
+        shown
+    };
+    if shown {
+        log::write("Popup von Outlook geschlossen");
+        let _ = w.close();
+        return;
+    }
+    log::write("Popup von Outlook geschlossen (ohne Seite) – wartet auf Download");
+    let _ = w.hide();
+    let app = app.clone();
+    let shared = shared.clone();
+    // A download that ends closes it earlier (`close_if_download_popup`). One still
+    // running after the grace period is not cut off: its end closes the popup.
+    std::thread::spawn(move || {
+        std::thread::sleep(CLOSED_POPUP_GRACE);
+        let busy = lock(&shared.nav)
+            .popup_downloads
+            .get(&label)
+            .is_some_and(|d| !d.idle());
+        if busy {
+            return;
+        }
+        if let Some(w) = app.get_webview_window(&label) {
+            log::write("Popup nach Wartezeit geschlossen");
+            let _ = w.close();
+        }
+    });
+}
+
 /// A popup that only existed for downloads is closed once none is running any more
 /// (or the only one was refused) – not earlier, so WebKit and Tauri still have it while
 /// a download runs. A popup that has shown a page meanwhile stays open.
@@ -664,11 +785,10 @@ fn close_if_download_popup<R: Runtime>(app: &AppHandle<R>, shared: &Shared, labe
     let close = {
         let mut nav = lock(&shared.nav);
         let shown = nav.popups_shown.contains(label);
-        let done = !shown
-            && nav
-                .popup_downloads
-                .get(label)
-                .is_some_and(PopupDownloads::should_close);
+        let downloads = nav.popup_downloads.get(label);
+        let idle = downloads.is_none_or(PopupDownloads::idle);
+        let done = (!shown && downloads.is_some_and(PopupDownloads::should_close))
+            || (nav.popups_close_requested.contains(label) && idle);
         if done {
             nav.popup_downloads.remove(label);
         }
@@ -679,6 +799,31 @@ fn close_if_download_popup<R: Runtime>(app: &AppHandle<R>, shared: &Shared, labe
             let _ = w.close();
         }
     }
+}
+
+/// `config.user_agent` if set (default: the WebView's own user agent).
+fn configured_user_agent(cfg: &config::Config) -> Option<String> {
+    cfg.user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Logical top-left position that centres a popup of `size` (default 800×600) over
+/// the main window. `None` if the main window is unavailable.
+fn centered_over_main<R: Runtime>(
+    app: &AppHandle<R>,
+    size: Option<tauri::LogicalSize<f64>>,
+) -> Option<(f64, f64)> {
+    let main = app.get_webview_window(MAIN)?;
+    let scale = main.scale_factor().ok()?;
+    let pos = main.outer_position().ok()?.to_logical::<f64>(scale);
+    let main_size = main.outer_size().ok()?.to_logical::<f64>(scale);
+    let size = size.unwrap_or(tauri::LogicalSize::new(800.0, 600.0));
+    let x = pos.x + ((main_size.width - size.width) / 2.0).max(0.0);
+    let y = pos.y + ((main_size.height - size.height) / 2.0).max(0.0);
+    Some((x, y))
 }
 
 /// Popup for an allowed `window.open`/`target=_blank` (sign-in, attachment viewer, …).
@@ -702,8 +847,19 @@ fn build_popup<R: Runtime>(
     let app_load = app.clone();
     let shared_load = shared.clone();
     let blank = Url::parse("about:blank").expect("static URL");
-    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank))
-        .window_features(features)
+    let position = centered_over_main(app, features.size());
+    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(blank))
+        .window_features(features);
+    // The position WebKit reports for `window.open` is unreliable on macOS (the sign-in
+    // popup ended up in a screen corner): centre popups over the main window instead.
+    if let Some((x, y)) = position {
+        builder = builder.position(x, y);
+    }
+    // The opener's configuration does not carry the custom user agent.
+    if let Some(ua) = configured_user_agent(&shared.cfg()) {
+        builder = builder.user_agent(&ua);
+    }
+    let window = builder
         // Tauri's own file-drop handling would swallow all drag events: HTML5 drag and
         // drop in Outlook (moving mails to folders, attaching files) needs WebKit's.
         .disable_drag_drop_handler()
@@ -809,7 +965,10 @@ fn build_window<R: Runtime>(
             match nav::new_window_decision(&popup_hosts, &url) {
                 Decision::Allow => {
                     match build_popup(&app_new, shared_new.clone(), &url, features) {
-                        Ok(Some(window)) => NewWindowResponse::Create { window },
+                        Ok(Some(window)) => {
+                            log::write(&format!("Popup geöffnet: {}", nav::redact(&url)));
+                            NewWindowResponse::Create { window }
+                        }
                         Ok(None) | Err(_) => {
                             // No error text: it may contain the target URL.
                             log::write(&format!(
@@ -824,7 +983,10 @@ fn build_window<R: Runtime>(
                     shared_new.open_external(&app_new, &url);
                     NewWindowResponse::Deny
                 }
-                Decision::Block => NewWindowResponse::Deny,
+                Decision::Block => {
+                    log::write(&format!("Popup abgelehnt: {}", nav::redact(&url)));
+                    NewWindowResponse::Deny
+                }
             }
         })
         .on_download(downloads)
@@ -837,8 +999,8 @@ fn build_window<R: Runtime>(
                 let _ = window.eval("window.__pw && window.__pw.arm()");
             }
         });
-    if let Some(ua) = cfg.user_agent.as_deref().filter(|s| !s.trim().is_empty()) {
-        builder = builder.user_agent(ua);
+    if let Some(ua) = configured_user_agent(&cfg) {
+        builder = builder.user_agent(&ua);
     }
     let window = builder.build()?;
 
@@ -1000,6 +1162,14 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &sep()?,
             &MenuItem::with_id(
                 app,
+                "reset_sign_in",
+                tr("Anmeldung zurücksetzen …", "Reset Sign-in …"),
+                true,
+                None::<&str>,
+            )?,
+            &sep()?,
+            &MenuItem::with_id(
+                app,
                 "test_notification",
                 tr("Testmitteilung senden", "Send Test Notification"),
                 true,
@@ -1074,7 +1244,82 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
                 dock::bring_to_front(w);
             }
         }
+        #[cfg(target_os = "macos")]
+        "reset_sign_in" => {
+            if let Some(w) = &window {
+                reset_sign_in(app, &shared, w);
+            }
+        }
         _ => {}
+    }
+}
+
+/// Menu "Reset sign-in …": after confirmation, removes PostWarden's stored website
+/// data (sign-in cookies, storage, caches – nothing is read) and loads Outlook again,
+/// so Microsoft asks for password and MFA. Needed when Outlook keeps working but
+/// attachments fail ("Bei der Antwort ist ein Fehler aufgetreten"): the tenant wants a
+/// fresh MFA for them, and the remembered sign-in never asks for one.
+#[cfg(target_os = "macos")]
+fn reset_sign_in<R: Runtime>(app: &AppHandle<R>, shared: &Arc<Shared>, window: &WebviewWindow<R>) {
+    dock::bring_to_front(window);
+    let confirmed = macos::confirm(
+        tr("Anmeldung zurücksetzen?", "Reset sign-in?"),
+        tr(
+            "PostWarden vergisst die gespeicherte Anmeldung (Cookies und Websitedaten) und lädt Outlook neu. Danach meldest du dich mit Passwort und Zwei-Faktor-Authentifizierung neu an.\n\nHilft, wenn Anhänge nicht mehr laden („Bei der Antwort ist ein Fehler aufgetreten“). Deine Mails sind nicht betroffen.",
+            "PostWarden forgets the stored sign-in (cookies and website data) and reloads Outlook. You then sign in again with password and two-factor authentication.\n\nHelps when attachments no longer load. Your mail is not affected.",
+        ),
+        tr("Zurücksetzen", "Reset"),
+        tr("Abbrechen", "Cancel"),
+    );
+    if !confirmed {
+        return;
+    }
+    // Popups share the data store; close them so no page writes the session back.
+    for (label, w) in app.webview_windows() {
+        if label != MAIN {
+            let _ = w.close();
+        }
+    }
+    if let Ok(blank) = Url::parse("about:blank") {
+        let _ = window.navigate(blank);
+    }
+    // Outlook may still be unloading and write its session back (a token refresh in
+    // flight): clear once now and once more after a pause, then load Outlook again.
+    let shared = shared.clone();
+    let main = window.clone();
+    clear_website_data_then(
+        window,
+        Box::new(move || {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                let again = main.clone();
+                clear_website_data_then(
+                    &main,
+                    Box::new(move || {
+                        log::write("Anmeldung zurückgesetzt (Websitedaten gelöscht)");
+                        if let Ok(start) = Url::parse(&shared.cfg().start_url) {
+                            let _ = again.navigate(start);
+                        }
+                    }),
+                );
+            });
+        }),
+    );
+}
+
+/// Removes all website data of `window`'s data store, then calls `done` (main thread).
+/// Logs a failure (and never calls `done`) if that is not possible.
+#[cfg(target_os = "macos")]
+fn clear_website_data_then<R: Runtime>(window: &WebviewWindow<R>, done: Box<dyn FnOnce() + Send>) {
+    let dispatched = window.with_webview(move |wv| {
+        // SAFETY: handle comes straight from Tauri, closure runs on the main thread.
+        let done: Box<dyn FnOnce()> = done;
+        if !unsafe { macos::clear_website_data(wv.inner(), done) } {
+            log::write("Anmeldung zurücksetzen fehlgeschlagen");
+        }
+    });
+    if dispatched.is_err() {
+        log::write("Anmeldung zurücksetzen fehlgeschlagen");
     }
 }
 
@@ -1241,6 +1486,7 @@ pub fn run() {
                 if let Some(shared) = window.try_state::<Arc<Shared>>() {
                     let mut nav = lock(&shared.nav);
                     nav.popups_shown.remove(window.label());
+                    nav.popups_close_requested.remove(window.label());
                     nav.popup_downloads.remove(window.label());
                 }
             }
