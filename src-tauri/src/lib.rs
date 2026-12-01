@@ -145,6 +145,11 @@ pub struct Shared {
     /// The main window's pre-commit navigation guard is in place. Without it nothing
     /// ever loads Outlook (fail closed) – also not a reload.
     guarded: std::sync::atomic::AtomicBool,
+    /// "Reset sign-in" is running: no reload may load Outlook against a half-cleared
+    /// data store, and a second reset waits for the first.
+    resetting: std::sync::atomic::AtomicBool,
+    /// The "Reset sign-in" confirmation sheet is open: no second one is queued.
+    confirming: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -175,6 +180,8 @@ impl Shared {
             last_banner_pattern: Mutex::new(None),
             limits: Mutex::new(ratelimit::Limits::default()),
             guarded: std::sync::atomic::AtomicBool::new(false),
+            resetting: std::sync::atomic::AtomicBool::new(false),
+            confirming: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -299,6 +306,10 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, shared: &Shared, effects: Vec<Effec
 fn reload<R: Runtime>(window: &WebviewWindow<R>, shared: &Shared) {
     if !shared.guarded.load(Ordering::SeqCst) {
         log::write("Neu laden abgelehnt: Navigationsschutz nicht verfügbar");
+        return;
+    }
+    if shared.resetting.load(Ordering::SeqCst) {
+        log::write("Neu laden übersprungen: Anmeldung wird zurückgesetzt (lädt danach selbst)");
         return;
     }
     let cfg = shared.cfg();
@@ -516,9 +527,9 @@ fn guard_main_frame<R: Runtime>(
 }
 
 /// Installs the pre-commit main-frame policy on `window`.
-#[cfg(target_os = "macos")]
 /// Returns whether the guard is in place. Called on the main thread, where
 /// `with_webview` runs its closure inline; anything else counts as failure.
+#[cfg(target_os = "macos")]
 fn install_guard<R: Runtime>(
     window: &WebviewWindow<R>,
     app: &AppHandle<R>,
@@ -642,12 +653,15 @@ fn download_handler<R: Runtime>(
                 Decision::Allow => {
                     log::write("Download gestartet");
                     // Target path, for the Dock's Downloads stack once it has finished
-                    // (macOS reports no path in `Finished`). Memory only, never logged.
-                    lock(&shared.nav)
-                        .download_targets
-                        .entry(url.to_string())
-                        .or_default()
-                        .push(destination.clone());
+                    // (macOS reports no path in `Finished`) – only if the user has
+                    // switched that on. Memory only, never logged.
+                    if cfg.download_dock_bounce {
+                        lock(&shared.nav)
+                            .download_targets
+                            .entry(url.to_string())
+                            .or_default()
+                            .push(destination.clone());
+                    }
                     // Counted for every window, so a later "close when done" never
                     // closes a popup while an earlier download still runs.
                     lock(&shared.nav)
@@ -687,11 +701,15 @@ fn download_handler<R: Runtime>(
                 }
                 target
             };
-            // Like Safari: the Downloads stack in the Dock bounces. (A notification is
-            // not shown while PostWarden is frontmost – which it is when downloading.)
+            // Opt-in (`download_dock_bounce`), like Safari: the Downloads stack in the
+            // Dock bounces. (A notification is not shown while PostWarden is frontmost
+            // – which it is when downloading.)
             #[cfg(target_os = "macos")]
+            // Re-checked: the option may have been switched off meanwhile.
             if let (true, Some(path)) = (success, &target) {
-                macos::announce_download(path);
+                if shared.cfg().download_dock_bounce {
+                    macos::announce_download(path);
+                }
             }
             #[cfg(not(target_os = "macos"))]
             let _ = target;
@@ -731,12 +749,34 @@ fn download_handler<R: Runtime>(
 
 /// How long a popup the page closed early may stay hidden waiting for its download.
 const CLOSED_POPUP_GRACE: Duration = Duration::from_secs(60);
+/// Grace periods a closed popup may keep loading before a download has started.
+const CLOSED_POPUP_LOADING_ROUNDS: u32 = 10;
+
+/// Whether the popup's web view is still loading (asked on the main thread; false if
+/// the window is gone, true if the main thread does not answer in time). Called from a
+/// background thread only.
+fn webview_is_loading<R: Runtime>(w: &WebviewWindow<R>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dispatched = w.with_webview(move |wv| {
+            // SAFETY: handle comes straight from Tauri, closure runs on the main thread.
+            let _ = tx.send(unsafe { macos::is_loading(wv.inner()) });
+        });
+        dispatched.is_ok() && rx.recv_timeout(Duration::from_secs(5)).unwrap_or(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w;
+        false
+    }
+}
 
 /// The page closed a popup (`window.close()` or the opener closed it). A popup that has
 /// shown a page (sign-in, compose, …) closes right away. One that never showed a page
 /// may still be loading an attachment – Outlook opens the download URL in a popup and
 /// closes it at once; closing the window would cancel the download. It is hidden and
-/// closed once no download is pending; without one, after `CLOSED_POPUP_GRACE`.
+/// closed once no download is pending; without a running one, after `CLOSED_POPUP_GRACE`.
 fn popup_closed_by_page<R: Runtime>(
     app: &AppHandle<R>,
     shared: &Arc<Shared>,
@@ -746,11 +786,14 @@ fn popup_closed_by_page<R: Runtime>(
     let shown = {
         let mut nav = lock(&shared.nav);
         let shown = nav.popups_shown.contains(&label);
-        if !shown {
-            nav.popups_close_requested.insert(label.clone());
-        }
-        shown
+        // A page may call `window.close()` again: one waiter per popup.
+        let first = shown || nav.popups_close_requested.insert(label.clone());
+        (shown, first)
     };
+    let (shown, first) = shown;
+    if !first {
+        return;
+    }
     if shown {
         log::write("Popup von Outlook geschlossen");
         let _ = w.close();
@@ -763,13 +806,29 @@ fn popup_closed_by_page<R: Runtime>(
     // A download that ends closes it earlier (`close_if_download_popup`). One still
     // running after the grace period is not cut off: its end closes the popup.
     std::thread::spawn(move || {
-        std::thread::sleep(CLOSED_POPUP_GRACE);
-        let busy = lock(&shared.nav)
-            .popup_downloads
-            .get(&label)
-            .is_some_and(|d| !d.idle());
-        if busy {
-            return;
+        // A download WebKit has accepted ends with `Finished` (success or not), which
+        // closes the popup. A response whose `Requested` never came (web content gone)
+        // does not hold it: after the grace period only running downloads count.
+        // A server that is slow to answer (a large ZIP) keeps WebKit loading: that holds
+        // it too, for at most `CLOSED_POPUP_LOADING_ROUNDS` grace periods.
+        let mut loading_rounds = 0;
+        loop {
+            std::thread::sleep(CLOSED_POPUP_GRACE);
+            let running = lock(&shared.nav)
+                .popup_downloads
+                .get(&label)
+                .is_some_and(|d| d.running > 0);
+            if running {
+                continue;
+            }
+            loading_rounds += 1;
+            if loading_rounds >= CLOSED_POPUP_LOADING_ROUNDS {
+                break;
+            }
+            match app.get_webview_window(&label) {
+                Some(w) if webview_is_loading(&w) => {}
+                _ => break,
+            }
         }
         if let Some(w) = app.get_webview_window(&label) {
             log::write("Popup nach Wartezeit geschlossen");
@@ -1261,19 +1320,57 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
 /// fresh MFA for them, and the remembered sign-in never asks for one.
 #[cfg(target_os = "macos")]
 fn reset_sign_in<R: Runtime>(app: &AppHandle<R>, shared: &Arc<Shared>, window: &WebviewWindow<R>) {
-    dock::bring_to_front(window);
-    let confirmed = macos::confirm(
-        tr("Anmeldung zurücksetzen?", "Reset sign-in?"),
-        tr(
-            "PostWarden vergisst die gespeicherte Anmeldung (Cookies und Websitedaten) und lädt Outlook neu. Danach meldest du dich mit Passwort und Zwei-Faktor-Authentifizierung neu an.\n\nHilft, wenn Anhänge nicht mehr laden („Bei der Antwort ist ein Fehler aufgetreten“). Deine Mails sind nicht betroffen.",
-            "PostWarden forgets the stored sign-in (cookies and website data) and reloads Outlook. You then sign in again with password and two-factor authentication.\n\nHelps when attachments no longer load. Your mail is not affected.",
-        ),
-        tr("Zurücksetzen", "Reset"),
-        tr("Abbrechen", "Cancel"),
-    );
-    if !confirmed {
+    // Without the navigation guard the window must stay empty (as at start-up).
+    if !shared.guarded.load(Ordering::SeqCst) {
+        log::write("Anmeldung zurücksetzen abgelehnt: Navigationsschutz nicht verfügbar");
         return;
     }
+    if shared.resetting.load(Ordering::SeqCst) {
+        return;
+    }
+    dock::bring_to_front(window);
+    if shared.confirming.swap(true, Ordering::SeqCst) {
+        return; // the sheet is already open
+    }
+    let Ok(ns_window) = window.ns_window() else {
+        shared.confirming.store(false, Ordering::SeqCst);
+        return;
+    };
+    let (app_ok, shared_ok, window_ok) = (app.clone(), shared.clone(), window.clone());
+    let on_result: Box<dyn FnOnce(bool)> = Box::new(move |confirmed| {
+        shared_ok.confirming.store(false, Ordering::SeqCst);
+        if confirmed {
+            run_reset(&app_ok, &shared_ok, &window_ok);
+        }
+    });
+    // SAFETY: NSWindow straight from Tauri; menu handlers run on the main thread.
+    let shown = unsafe {
+        macos::confirm_sheet(
+            ns_window,
+            tr("Anmeldung zurücksetzen?", "Reset sign-in?"),
+            tr(
+                "PostWarden vergisst die gespeicherte Anmeldung (Cookies und Websitedaten) und lädt Outlook neu. Danach meldest du dich mit Passwort und Zwei-Faktor-Authentifizierung neu an.\n\nHilft, wenn Anhänge nicht mehr laden („Bei der Antwort ist ein Fehler aufgetreten“). Deine Mails sind nicht betroffen; laufende Downloads können abbrechen.",
+                "PostWarden forgets the stored sign-in (cookies and website data) and reloads Outlook. You then sign in again with password and two-factor authentication.\n\nHelps when attachments no longer load. Your mail is not affected; running downloads may be cancelled.",
+            ),
+            tr("Zurücksetzen", "Reset"),
+            tr("Abbrechen", "Cancel"),
+            on_result,
+        )
+    };
+    if !shown {
+        shared.confirming.store(false, Ordering::SeqCst);
+        log::write("Anmeldung zurücksetzen: Bestätigung nicht möglich");
+    }
+}
+
+/// The confirmed reset (see [`reset_sign_in`]).
+#[cfg(target_os = "macos")]
+fn run_reset<R: Runtime>(app: &AppHandle<R>, shared: &Arc<Shared>, window: &WebviewWindow<R>) {
+    if shared.resetting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Downloads cancelled below never see `Finished`; drop all remembered paths.
+    lock(&shared.nav).download_targets.clear();
     // Popups share the data store; close them so no page writes the session back.
     for (label, w) in app.webview_windows() {
         if label != MAIN {
@@ -1285,41 +1382,115 @@ fn reset_sign_in<R: Runtime>(app: &AppHandle<R>, shared: &Arc<Shared>, window: &
     }
     // Outlook may still be unloading and write its session back (a token refresh in
     // flight): clear once now and once more after a pause, then load Outlook again.
+    let app = app.clone();
     let shared = shared.clone();
     let main = window.clone();
     clear_website_data_then(
         window,
-        Box::new(move || {
+        Box::new(move |ok| {
+            if !ok {
+                return finish_reset(&app, &shared, &main, false);
+            }
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(1));
                 let again = main.clone();
                 clear_website_data_then(
                     &main,
-                    Box::new(move || {
-                        log::write("Anmeldung zurückgesetzt (Websitedaten gelöscht)");
-                        if let Ok(start) = Url::parse(&shared.cfg().start_url) {
-                            let _ = again.navigate(start);
-                        }
-                    }),
+                    Box::new(move |ok| finish_reset(&app, &shared, &again, ok)),
                 );
             });
         }),
     );
 }
 
-/// Removes all website data of `window`'s data store, then calls `done` (main thread).
-/// Logs a failure (and never calls `done`) if that is not possible.
+/// End of "Reset sign-in": loads Outlook again – on about:blank `reload` loads
+/// `start_url`, through the same guarded entry as every other reload – also after a
+/// failure, so the window never stays empty.
 #[cfg(target_os = "macos")]
-fn clear_website_data_then<R: Runtime>(window: &WebviewWindow<R>, done: Box<dyn FnOnce() + Send>) {
+fn finish_reset<R: Runtime>(
+    app: &AppHandle<R>,
+    shared: &Arc<Shared>,
+    window: &WebviewWindow<R>,
+    ok: bool,
+) {
+    shared.resetting.store(false, Ordering::SeqCst);
+    if ok {
+        log::write("Anmeldung zurückgesetzt (Websitedaten gelöscht)");
+    } else {
+        log::write("Anmeldung zurücksetzen fehlgeschlagen");
+        shared.notify(
+            app,
+            Message::info(
+                tr("Zurücksetzen fehlgeschlagen", "Reset failed"),
+                tr(
+                    "Die Anmeldedaten konnten nicht gelöscht werden. Details im Protokoll.",
+                    "The sign-in data could not be removed. Details in the log.",
+                ),
+            ),
+        );
+    }
+    reload(window, shared);
+}
+
+/// Callback of [`clear_website_data_then`]: true once WebKit has removed the data.
+#[cfg(target_os = "macos")]
+type ClearDone = Box<dyn FnOnce(bool) + Send>;
+
+/// Calls the callback with `false` when dropped uncalled – WebKit dropping its
+/// completion block, or Tauri dropping a `with_webview` closure for a window that is
+/// gone – so "Reset sign-in" never hangs with `resetting` set.
+#[cfg(target_os = "macos")]
+struct DoneOnce(Option<ClearDone>);
+
+#[cfg(target_os = "macos")]
+impl Drop for DoneOnce {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(false);
+        }
+    }
+}
+
+/// How long [`clear_website_data_then`] waits for WebKit before giving up.
+#[cfg(target_os = "macos")]
+const CLEAR_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Removes all website data of `window`'s data store, then calls `done(true)`; calls
+/// `done(false)` if that is not possible or WebKit does not answer within
+/// [`CLEAR_TIMEOUT`]. Exactly one call.
+#[cfg(target_os = "macos")]
+fn clear_website_data_then<R: Runtime>(window: &WebviewWindow<R>, done: ClearDone) {
+    let slot = Arc::new(Mutex::new(DoneOnce(Some(done))));
+    let take = |slot: &Mutex<DoneOnce>| lock(slot).0.take();
+    // Watchdog: a hung WebKit neither calls nor drops its completion block. A weak
+    // reference, so the drop guard still fires as soon as everyone else lets go.
+    let watched = Arc::downgrade(&slot);
+    std::thread::spawn(move || {
+        std::thread::sleep(CLEAR_TIMEOUT);
+        if let Some(done) = watched.upgrade().and_then(|slot| take(&slot)) {
+            log::write("Websitedaten löschen: keine Antwort von WebKit (Zeitüberschreitung)");
+            done(false);
+        }
+    });
+    let in_webview = slot.clone();
     let dispatched = window.with_webview(move |wv| {
+        let on_success = in_webview.clone();
+        let success: Box<dyn FnOnce()> = Box::new(move || {
+            if let Some(done) = take(&on_success) {
+                done(true);
+            }
+        });
         // SAFETY: handle comes straight from Tauri, closure runs on the main thread.
-        let done: Box<dyn FnOnce()> = done;
-        if !unsafe { macos::clear_website_data(wv.inner(), done) } {
-            log::write("Anmeldung zurücksetzen fehlgeschlagen");
+        if !unsafe { macos::clear_website_data(wv.inner(), success) } {
+            if let Some(done) = take(&in_webview) {
+                done(false);
+            }
         }
     });
     if dispatched.is_err() {
-        log::write("Anmeldung zurücksetzen fehlgeschlagen");
+        if let Some(done) = take(&slot) {
+            done(false);
+        }
     }
 }
 
@@ -1342,6 +1513,9 @@ fn reload_config<R: Runtime>(app: &AppHandle<R>, shared: &Shared) {
     warn_hosts_without_ipc(&cfg);
     shared.machine().set_settings(settings_from(&cfg));
     sync_autostart(app, &cfg);
+    if !cfg.download_dock_bounce {
+        lock(&shared.nav).download_targets.clear();
+    }
     *shared.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     log::write("Konfiguration neu geladen");
     // The page fetches the new selectors/patterns on load.

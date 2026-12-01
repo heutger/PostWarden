@@ -59,7 +59,7 @@ Stattdessen:
 ### F7 – Menüleiste/Menüs
 - App-Menü: Über PostWarden, Einstellungen…, Beenden.
 - Ansicht: Neu laden, Zoom.
-- Diagnose: Konfigurationsdatei öffnen, Konfiguration neu laden, Protokoll anzeigen, Testmitteilung senden.
+- Diagnose: Konfigurationsdatei öffnen, Konfiguration neu laden, Protokoll anzeigen, Anmeldung zurücksetzen …, Testmitteilung senden. „Anmeldung zurücksetzen“ löscht nach ausdrücklicher Bestätigung PostWardens Websitedaten (Cookies, Speicher) und lädt Outlook neu – eine vom Nutzer ausgelöste Aktion, keine Automatisierung; PostWarden liest dabei nichts aus.
 - Kein Menüleisten-Symbol (Nutzerwunsch). Optional später.
 
 ### F8 – Konfiguration
@@ -69,7 +69,7 @@ Datei `~/Library/Application Support/PostWarden/config.json`, beim ersten Start 
 - `unread` (Posteingangsnamen, Selektoren, Regex für Zähler und Titel).
 - `auth_banner` (Selektoren, Muster – spezifisch vor allgemein, z. B. „sie müssen sich anmelden“, „sitzung (ist )?abgelaufen“ –, zusätzliche Ausschlussbereiche, Maximallänge).
 - `error_page.patterns`.
-- `heartbeat_minutes`, `auth_reminder_minutes`, `grace_seconds`, `poll_seconds`, `bring_to_front_on_auth`, `notify_on_reconnect`, `notification_show_content`, `launch_at_login`, `user_agent`.
+- `heartbeat_minutes`, `auth_reminder_minutes`, `grace_seconds`, `poll_seconds`, `bring_to_front_on_auth`, `notify_on_reconnect`, `notification_show_content`, `download_dock_bounce`, `launch_at_login`, `user_agent`.
 
 Das frühere Feld `allowed_hosts` wird ignoriert.
 

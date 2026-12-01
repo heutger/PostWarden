@@ -126,6 +126,11 @@ pub struct Config {
     pub notify_on_reconnect: bool,
     /// Pass sender/subject of Outlook's own web notifications on to macOS.
     pub notification_show_content: bool,
+    /// Let the Dock's Downloads stack bounce when a download has finished. Off by
+    /// default: macOS needs the full file path for it, posted as a distributed
+    /// notification that other local processes can receive (the name of an
+    /// attachment may reveal mail content).
+    pub download_dock_bounce: bool,
     pub launch_at_login: bool,
     /// Only set if Outlook rejects the WebView (e.g. the UA string of the installed Safari).
     pub user_agent: Option<String>,
@@ -207,6 +212,7 @@ impl Default for Config {
             bring_to_front_on_auth: true,
             notify_on_reconnect: true,
             notification_show_content: false,
+            download_dock_bounce: false,
             launch_at_login: true,
             user_agent: None,
         }
@@ -579,6 +585,21 @@ mod tests {
         let cfg = Config::default();
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(Config::parse(&json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn dock_bounce_is_opt_in() {
+        // A config from 0.1.0 has no such field: it stays off.
+        assert!(
+            !Config::parse(r#"{ "heartbeat_minutes": 5 }"#)
+                .unwrap()
+                .download_dock_bounce
+        );
+        assert!(
+            Config::parse(r#"{ "download_dock_bounce": true }"#)
+                .unwrap()
+                .download_dock_bounce
+        );
     }
 
     #[test]

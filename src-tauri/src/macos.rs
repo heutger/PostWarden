@@ -355,30 +355,62 @@ pub unsafe fn install_close_guard(
     true
 }
 
-/// Modal confirmation (NSAlert, warning style): true if `confirm` was chosen.
-/// Main thread only (menu handlers run there); false otherwise.
-pub fn confirm(title: &str, text: &str, confirm: &str, cancel: &str) -> bool {
+/// Asks for confirmation in a sheet on `ns_window` (NSAlert) and calls `on_result`
+/// with true if `confirm` was chosen. Not modal for the app: the menu handler returns
+/// at once and AppKit calls `on_result` later from its run loop (a nested modal loop
+/// inside tao's event callback could deadlock on a redraw or a Dock click). Return
+/// does nothing, Escape cancels; the destructive button needs a click. Returns false
+/// (and never calls `on_result`) if the sheet cannot be shown.
+///
+/// # Safety
+/// `ns_window` must be a valid `NSWindow*` (from Tauri's `ns_window()`), main thread.
+pub unsafe fn confirm_sheet(
+    ns_window: *mut c_void,
+    title: &str,
+    text: &str,
+    confirm: &str,
+    cancel: &str,
+    on_result: Box<dyn FnOnce(bool)>,
+) -> bool {
+    use block2::RcBlock;
     use objc2::runtime::AnyClass;
     if MainThreadMarker::new().is_none() {
         return false;
     }
-    let Some(class) = AnyClass::get(c"NSAlert") else {
+    let (Some(class), Some(window)) = (
+        AnyClass::get(c"NSAlert"),
+        (ns_window as *const AnyObject).as_ref(),
+    ) else {
         return false;
     };
     // NSAlertFirstButtonReturn
     const FIRST_BUTTON: isize = 1000;
-    // SAFETY: main thread; NSAlert API with valid NSString arguments.
-    unsafe {
-        let alert: Retained<AnyObject> = msg_send![class, new];
-        let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(title)];
-        let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(text)];
-        let _: *mut AnyObject =
-            msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(confirm)];
-        let _: *mut AnyObject =
-            msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(cancel)];
-        let response: isize = msg_send![&*alert, runModal];
-        response == FIRST_BUTTON
+    let alert: Retained<AnyObject> = msg_send![class, new];
+    let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(title)];
+    let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(text)];
+    let confirm_button: *mut AnyObject =
+        msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(confirm)];
+    let cancel_button: *mut AnyObject =
+        msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(cancel)];
+    if let (Some(ok), Some(no)) = (confirm_button.as_ref(), cancel_button.as_ref()) {
+        let _: () = msg_send![ok, setKeyEquivalent: &*NSString::from_str("")];
+        let _: () = msg_send![ok, setHasDestructiveAction: true];
+        let _: () = msg_send![no, setKeyEquivalent: &*NSString::from_str("\u{1b}")];
     }
+    let keep_alive = RefCell::new(Some(alert.clone()));
+    let on_result = RefCell::new(Some(on_result));
+    let handler = RcBlock::new(move |response: isize| {
+        keep_alive.borrow_mut().take();
+        if let Some(f) = on_result.borrow_mut().take() {
+            f(response == FIRST_BUTTON);
+        }
+    });
+    let _: () = msg_send![
+        &*alert,
+        beginSheetModalForWindow: window,
+        completionHandler: &*handler
+    ];
+    true
 }
 
 /// Removes all website data (cookies, storage, caches) of the web view's data store –
@@ -428,6 +460,17 @@ pub unsafe fn clear_website_data(wkwebview: *mut c_void, done: Box<dyn FnOnce()>
         completionHandler: &*handler
     ];
     true
+}
+
+/// Whether the web view is loading a document.
+///
+/// # Safety
+/// `wkwebview` must be the `WKWebView*` handed out by `with_webview` (main thread).
+pub unsafe fn is_loading(wkwebview: *mut c_void) -> bool {
+    match (wkwebview as *const AnyObject).as_ref() {
+        Some(webview) => msg_send![webview, isLoading],
+        None => false,
+    }
 }
 
 /// Tells the Dock that a download finished at `path`: its Downloads stack bounces, as
