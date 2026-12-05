@@ -18,6 +18,7 @@ pub fn init(dir: PathBuf) {
 }
 
 pub fn write(line: &str) {
+    // chrono is used only here; replacing it is GitHub issue #13.
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     #[cfg(debug_assertions)]
     eprintln!("[{stamp}] {line}");

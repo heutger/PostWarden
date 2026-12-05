@@ -109,6 +109,7 @@ struct NavState {
     /// download is pending (Outlook closes its download popup right away).
     popups_close_requested: std::collections::HashSet<String>,
     /// Running downloads: source URL → target paths (the same URL may run twice).
+    /// Entries of downloads that never report `Finished` go stale (GitHub issue #12).
     download_targets: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     /// Empty popups whose only content is a running download (closed when it ends).
     popup_downloads: std::collections::HashMap<String, PopupDownloads>,
@@ -777,6 +778,10 @@ fn webview_is_loading<R: Runtime>(w: &WebviewWindow<R>) -> bool {
 /// may still be loading an attachment – Outlook opens the download URL in a popup and
 /// closes it at once; closing the window would cancel the download. It is hidden and
 /// closed once no download is pending; without a running one, after `CLOSED_POPUP_GRACE`.
+///
+/// Known gaps – check before changing this: the final close is decided off the main
+/// thread, so a download accepted in between can be cut off (GitHub issue #11); a
+/// download that never reports `Finished` keeps the hidden popup alive (#12).
 fn popup_closed_by_page<R: Runtime>(
     app: &AppHandle<R>,
     shared: &Arc<Shared>,
