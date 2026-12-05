@@ -43,6 +43,8 @@ Your own build is signed ad hoc. macOS may ask you to confirm opening it (right-
 - When a re-authentication banner is detected, the log names the configured pattern that matched (never the banner text). If your tenant or language uses a different wording, add it to `auth_banner.patterns` in the config.
 - The interface is German; menus and notifications switch to English when the first preferred language in macOS is not German. The log is always German.
 - **Diagnose → Testmitteilung senden** (*Diagnostics → Send Test Notification*) checks that macOS lets PostWarden show notifications (System Settings → Notifications → PostWarden: allow notifications and badges).
+- Downloaded attachments go to `~/Downloads`. Optionally, the Downloads stack in the Dock bounces when a download has finished (as with Safari): set `"download_dock_bounce": true` in the config. It is off by default because macOS needs the full file path for it, which PostWarden then announces in a system-wide message that other apps on your Mac can receive – an attachment's name may reveal what a mail is about.
+- **Attachments fail to load** with "Bei der Antwort ist ein Fehler aufgetreten" / "There was a problem with the response" while mail keeps working: your organization requires a fresh multi-factor sign-in for attachments, and the remembered sign-in never asks for one. Use **Diagnose → Anmeldung zurücksetzen …** (*Diagnostics → Reset Sign-in …*): PostWarden forgets its stored sign-in (cookies and website data) and reloads Outlook, so you sign in again with password and MFA.
 - Settings live in `~/Library/Application Support/PostWarden/config.json` (created on first launch; unchanged default lists from older versions are updated automatically, and deleting the file restores all defaults; **Diagnose → Konfiguration neu laden** applies changes). Log: `~/Library/Logs/PostWarden/postwarden.log` (state changes and counters only).
 
 ## Development
@@ -52,6 +54,8 @@ cd src-tauri
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 python3 inject/test/make_fixture.py   # then open inject/test/fixture.html in Safari → "ALL PASS"
 ```
+
+For local diagnosis only (never for releases), `cargo tauri build --bundles app --features web-inspector` builds an app that Safari's Web Inspector can attach to (Safari → Develop → this Mac → PostWarden).
 
 ## Trademarks
 

@@ -22,12 +22,15 @@ Immer mit der gebündelten App testen (`cargo tauri build`, dann `src-tauri/targ
 | 8 | Link in Mail anklicken | Öffnet im Standardbrowser |
 | 9 | 24 h im Hintergrund laufen lassen, dann Testmail | Badge + Mitteilung kommen weiterhin |
 | 10 | Netzwerkmonitor (LuLu/Little Snitch) | Nur Microsoft-Domains |
-| 11 | Anhang herunterladen / hochladen | Download in ~/Downloads, Upload-Dialog funktioniert |
+| 11 | Anhang herunterladen / hochladen | Download in ~/Downloads; Downloads-Stapel im Dock hüpft nur mit `download_dock_bounce: true` (Standard: kein Hüpfen); Upload-Dialog funktioniert |
 | 12 | ⌘C/⌘V/⌘Z/⌘R/⌘Q | Funktionieren |
 | 13 | Protokoll öffnen | Keine Betreffzeilen/Absender/Mailtexte enthalten |
-| 14 | „Anmelden“ im Sitzungs-Balken (öffnet Popup) | Anmeldung im PostWarden-Popup klappt; danach `!` weg. Popup ggf. selbst schließen |
+| 14 | „Anmelden“ im Sitzungs-Balken (öffnet Popup) | Popup erscheint mittig über dem Hauptfenster; Anmeldung (ggf. mit 2FA) klappt; Popup schließt sich danach selbst, `!` weg |
 | 15 | Link zu fremder Seite im Hauptfenster bzw. in einem Popup | Fremde Seite erscheint **nie** im PostWarden-Fenster, öffnet im Standardbrowser; Protokoll „Ziel nicht freigegeben: https://host“ bzw. „Popup-Ziel …“ |
 | 16 | Anhang herunterladen, dann `xattr -l ~/Downloads/<Datei>` | `com.apple.quarantine` vorhanden; Protokoll „Download gestartet“ (nicht „nicht freigegebene Quelle“ – sonst Host in `download_hosts`) |
 | 17 | 6 min im Kalender bleiben | „Status unklar“ + `!`; zurück in der Mailansicht verschwindet `!` ohne „Wieder verbunden“ |
 | 19 | Mail per Drag & Drop in einen Ordner ziehen; Datei aus dem Finder in eine neue Mail ziehen | Mail wird verschoben; Datei wird angehängt |
 | 18 | Ohne Netz starten (WLAN aus), nach 5 min WLAN an | „Status unklar“; spätestens beim nächsten automatischen Neuladen erscheint Outlook |
+| 20 | Hauptfenster schließen (rot), dann Diagnose → Anmeldung zurücksetzen …: Return, Esc, Abbrechen, während des Sheets aufs Dock-Symbol klicken; dann erneut → Zurücksetzen | Fenster erscheint mit Sheet, nichts friert ein; Return wirkt nicht, Esc/Abbrechen ändern nichts; Zurücksetzen: Microsoft-Anmeldung mit Passwort + 2FA, danach Outlook; Protokoll „Anmeldung zurückgesetzt“ |
+| 21 | Neue Mail in eigenem Fenster öffnen, dort „Verwerfen“ | Fenster mittig über dem Hauptfenster, schließt sich beim Verwerfen selbst; Protokoll „Popup geöffnet“ / „Popup von Outlook geschlossen“ |
+| 22 | Kalendertermin doppelklicken | Termin-Fenster erscheint mittig über dem Hauptfenster |

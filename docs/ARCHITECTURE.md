@@ -35,7 +35,7 @@ Kein Frontend-Bundler. Das Fenster lädt direkt `WebviewUrl::External(start_url)
   - Neue Fenster (`window.open`, `target=_blank`): falls Tauri-Version einen New-Window-Handler bietet (`on_new_window` o. ä.), externe Ziele im Browser öffnen, Microsoft-Ziele im selben Fenster oder einem zweiten WebviewWindow. Sonst Fallback im Injektionsskript: `window.open` überschreiben und Klicks auf `a[target=_blank]` abfangen.
   - Downloads: `.on_download(…)` → Ziel `~/Downloads`.
 - **Persistenz**: Standard-Datenspeicher der WKWebView verwenden (nicht inkognito). Keinen eigenen Cookie-Code schreiben.
-- **User-Agent**: Standard belassen. Nur wenn `config.user_agent` gesetzt ist, `.user_agent(…)` verwenden (Fallback falls Outlook „Browser nicht unterstützt“ meldet; dann typischerweise der UA der installierten Safari-Version).
+- **User-Agent**: Standard belassen. Nur wenn `config.user_agent` gesetzt ist, `.user_agent(…)` verwenden – für Hauptfenster und Popups (Popups übernehmen ihn nicht aus der Opener-Konfiguration). Fallback, falls Outlook „Browser nicht unterstützt“ meldet; dann typischerweise der UA der installierten Safari-Version. Hinweis: Anhang-Downloads mit „Bei der Antwort ist ein Fehler aufgetreten“ liegen **nicht** am UA, sondern an abgelaufener MFA (siehe Menüs → Anmeldung zurücksetzen).
 
 ### Hintergrund nicht einfrieren
 Zwei Ebenen, beide nötig:
@@ -54,6 +54,7 @@ Prüfen (TESTING): Läuft der MutationObserver/Heartbeat auch bei verstecktem Fe
 - `tauri-plugin-notification`. Berechtigung beim ersten Start anfragen.
 - Hinweis: Mitteilungen funktionieren zuverlässig nur aus dem gebündelten `.app` (nicht aus `cargo tauri dev`). Für Tests immer `cargo tauri build` und die App aus `target/release/bundle/macos/` starten.
 - Klick auf Mitteilung → Fenster zeigen/fokussieren (falls das Plugin Klick-Events auf macOS nicht liefert: dokumentieren, kein Muss für v1).
+- Download abgeschlossen → nur mit `download_dock_bounce: true` (Standard aus, Opt-in nach PW-035) hüpft der Downloads-Stapel im Dock (lokale Distributed Notification `com.apple.DownloadFileFinished` mit dem Zielpfad, wie Safari/Chrome). Das Dock reagiert nur auf den Dateipfad, nicht auf den Ordnerpfad (getestet); der Pfad samt Dateiname ist damit für andere lokale Prozesse sichtbar, wird aber nie geloggt. Ohne Opt-in merkt sich PostWarden keine Zielpfade; zusätzlich Info-Mitteilung ohne Dateinamen (der Name kann Mailinhalt verraten). Die Mitteilung erscheint nur, wenn PostWarden nicht im Vordergrund ist: mac-notification-sys implementiert `shouldPresentNotification:` nicht.
 - Entprellung in `notify.rs`: gleiche Kategorie nicht öfter als 1× pro 10 s; Auth-Reminder nach `auth_reminder_minutes`.
 
 ### IPC (Sicherheit!)
@@ -100,6 +101,10 @@ Prüfen (TESTING): Läuft der MutationObserver/Heartbeat auch bei verstecktem Fe
 
 ### Menüs
 Tauri-2-Menü-API (`tauri::menu::{Menu, Submenu, MenuItem, PredefinedMenuItem}`); Edit-Menü mit Predefined-Items, damit ⌘C/⌘V in der WebView funktionieren.
+
+**Diagnose → Anmeldung zurücksetzen …**: nur mit Navigationsschutz; nach Bestätigung in einem Sheet am Hauptfenster (kein `runModal`: eine verschachtelte Modal-Schleife in tao's Event-Callback kann bei Redraw oder Dock-Klick blockieren; Return wirkt nicht, Esc bricht ab) werden Popups geschlossen, das Hauptfenster auf `about:blank` gesetzt und alle Websitedaten des PostWarden-eigenen `WKWebsiteDataStore` gelöscht (`removeDataOfTypes:…`, nichts wird gelesen) – zweimal mit 1 s Pause, damit eine noch entladende Seite die Sitzung nicht zurückschreibt. Danach lädt `reload()` (geschützter Einstieg) `start_url`, auch nach einem Fehlschlag (dann mit Mitteilung). Während des Zurücksetzens ist jedes andere Neuladen gesperrt (`Shared::resetting`); der Abschluss-Callback wird genau einmal aufgerufen (Drop-Guard, dazu ein Watchdog nach 15 s, falls WebKit weder antwortet noch den Block freigibt); ein zweites Bestätigungs-Sheet wird nicht eingereiht (`Shared::confirming`). Anlass: Mandanten mit kurzer MFA-Frist für Microsoft Graph – Outlook läuft weiter, aber Anhänge scheitern (Token-Anfrage `AADSTS50078`, Outlook zeigt nur „Bei der Antwort ist ein Fehler aufgetreten“). Die gespeicherte Anmeldung („Angemeldet bleiben“) meldet still ohne neue MFA an; erst ohne sie fragt Microsoft wieder nach MFA. PostWarden erkennt den Fall nicht selbst (keine Netzwerkantworten mitlesen).
+
+**Popups, die die Seite schließt** (`window.close()` bzw. der Opener schließt sie): wry implementiert `webViewDidClose:` nicht; `macos::CloseGuard` steht vor wrys UI-Delegate und schließt das Fenster. Hat das Popup noch keine Seite gezeigt (evtl. lädt es einen Anhang), wird es nur versteckt und nach Download-Ende geschlossen; ohne laufenden Download nach 60 s, solange WebKit noch lädt (langsamer Server) höchstens nach 10 × 60 s. Popups öffnen mittig über dem Hauptfenster (WebKits `window.open`-Position ist auf macOS unzuverlässig).
 
 ### Autostart
 `tauri-plugin-autostart` (LaunchAgent), gesteuert durch `launch_at_login`.
